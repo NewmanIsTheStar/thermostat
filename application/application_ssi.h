@@ -9,6 +9,9 @@
     4. Use a backslash on every line except the last line when defining the tags
 */
 #define APPLICATION_SSI_TAGS \
+    x(redir)     \
+    x(calpge)    \
+    x(porpge)    \
     x(sp1viz)    \
     x(sp2viz)    \
     x(sp3viz)    \
@@ -483,6 +486,6 @@
     x(disdig)
 
   
-    u16_t application_ssi_handler(int iIndex, char *pcInsert, int iInsertLen, void *connection_state);
+u16_t application_ssi_handler(int iIndex, char *pcInsert, int iInsertLen, void *connection_state, int *error_status);
 
     #endif

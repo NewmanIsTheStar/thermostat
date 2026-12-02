@@ -75,7 +75,41 @@ body {
     </tr>
     <tr>
       <td colspan="2">&nbsp;</td> 
-    </tr>          
+    </tr>      
+    <tr>
+      <td>Local Time</td>
+      <td><!--#ltme--></td>
+    </tr>
+    <tr>
+      <td>Temperature</td>
+      <td><!--#tct--> &deg;<!--#tmpu--></td>      
+    </tr>
+    <tr>
+      <td>Set point</td>
+      <td><!--#tcs--> &deg;<!--#tmpu--></td>
+    </tr>
+    <tr>
+      <td>Heating target</td>
+      <td><!--#tchs--></td>
+    </tr>    
+    <tr>
+      <td>Cooling target</td>
+      <td><!--#tccs--></td>
+    </tr>  
+    <tr>
+      <td colspan="2">&nbsp;</td> 
+    </tr>     
+    <tr>
+      <td>Grid Status</td>
+      <td><!--#grids--></td>
+    </tr> 
+    <tr>
+      <td>Battery</td>
+      <td><!--#batp--> %</td>
+    </tr> 
+    <tr>
+      <td colspan="2">&nbsp;</td> 
+    </tr>     
     <tr>
       <td>Network Time</td>
       <td><!--#time--></td>
@@ -83,11 +117,11 @@ body {
     <tr>
       <td>Last reboot</td>
       <td><!--#dogtme--></td>
-    </tr>
+    </tr> 
     <tr>
-      <td>Up time</td>
+      <td>Up time:</td>
       <td><!--#uptme--></td>
-    </tr>         
+    </tr>        
     <tr>
       <td>Version</td>
       <td><!--#ghsh--></td>

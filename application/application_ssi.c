@@ -32,7 +32,7 @@ extern SYS_WEB_VARIABLES_T sys_web;
 
 
 
-u16_t application_ssi_handler(int iIndex, char *pcInsert, int iInsertLen, void *connection_state)
+u16_t application_ssi_handler(int iIndex, char *pcInsert, int iInsertLen, void *connection_state, int *error_status)
 {
     size_t printed;
     char timestamp[50];
@@ -49,9 +49,11 @@ u16_t application_ssi_handler(int iIndex, char *pcInsert, int iInsertLen, void *
     int schedule_slot;
     int schedule_relay;
 
+    *error_status = 0;
+
     switch(iIndex) 
     {
-        // *** application  SSI start ***
+
 
         // *** application  SSI start ***
         // case SSI_usurped:  // usurped
@@ -575,115 +577,46 @@ u16_t application_ssi_handler(int iIndex, char *pcInsert, int iInsertLen, void *
         // //     }
         // // }                                                                                                                                                   
         // // break; 
-        // case SSI_calpge: //calpge
-        // {
-        //     if (web.access_point_mode)
-        //     {
-        //         printed = snprintf(pcInsert, iInsertLen, "/network.shtml");
-        //     }
-        //     else
-        //     {
-        //         switch(cfg->personality)
-        //         {
-        //         default:
-        //         case NO_PERSONALITY:
-        //             //printf("redirecting to personality.shtml (%d)\n", cfg->personality);
-        //             printed = snprintf(pcInsert, iInsertLen, "/personality.shtml");
-        //             break;
-        //         case SPRINKLER_USURPER:
-        //             if (cfg->use_monday_as_week_start)
-        //             {
-        //                 //printf("redirecting to landscape_monday.shtml\n");
-        //                 printed = snprintf(pcInsert, iInsertLen, "/landscape_monday.shtml");
-        //             }
-        //             else
-        //             {
-        //                 //printf("redirecting to landscape.shtml\n");
-        //                 printed = snprintf(pcInsert, iInsertLen, "/landscape.shtml");
-        //             }
-        //             break;
-        //         case SPRINKLER_CONTROLLER:
-        //             if (cfg->use_monday_as_week_start)
-        //             {
-        //                 //printf("redirecting to landscape_monday.shtml\n");
-        //                 printed = snprintf(pcInsert, iInsertLen, "/zm_landscape.shtml");
-        //             }
-        //             else
-        //             {
-        //                 //printf("redirecting to landscape.shtml\n");
-        //                 printed = snprintf(pcInsert, iInsertLen, "/zs_landscape.shtml");
-        //             }
-        //             break;                
-        //         case LED_STRIP_CONTROLLER:
-        //             printed = snprintf(pcInsert, iInsertLen, "/led_controller.shtml");
-        //             break;
-        //         case HVAC_THERMOSTAT:
-        //             if (cfg->use_monday_as_week_start)
-        //             {
-        //                 //printf("redirecting to landscape_monday.shtml\n");
-        //                 printed = snprintf(pcInsert, iInsertLen, "/tm_thermostat.shtml");
-        //             }
-        //             else
-        //             {
-        //                 //printf("redirecting to landscape.shtml\n");
-        //                 printed = snprintf(pcInsert, iInsertLen, "/ts_thermostat.shtml");
-        //             }            
-        //             break;                
-        //         }
-        //     }
-        // }                                                                                                                                                   
-        // break; 
-        // case SSI_porpge: //porpge
-        // {
-        //     if (web.access_point_mode)
-        //     {
-        //         printed = snprintf(pcInsert, iInsertLen, "/network.shtml");
-        //     }
-        //     else
-        //     {            
-        //         switch(cfg->personality)
-        //         {
-        //         default:
-        //         case NO_PERSONALITY:
-        //             printed = snprintf(pcInsert, iInsertLen, "/personality.shtml");
-        //             break;
-        //         case SPRINKLER_USURPER:
-        //             if (cfg->use_monday_as_week_start)
-        //             {
-        //                 printed = snprintf(pcInsert, iInsertLen, "/monday.shtml");
-        //             }
-        //             else
-        //             {
-        //                 printed = snprintf(pcInsert, iInsertLen, "/sunday.shtml");
-        //             }
-        //             break;
-        //         case SPRINKLER_CONTROLLER:
-        //             if (cfg->use_monday_as_week_start)
-        //             {
-        //                 printed = snprintf(pcInsert, iInsertLen, "/monday.shtml");
-        //             }
-        //             else
-        //             {
-        //                 printed = snprintf(pcInsert, iInsertLen, "/sunday.shtml");
-        //             }
-        //             break;                
-        //         case LED_STRIP_CONTROLLER:
-        //             printed = snprintf(pcInsert, iInsertLen, "/led_controller.shtml");
-        //             break;
-        //         case HVAC_THERMOSTAT:
-        //             if (cfg->use_monday_as_week_start)
-        //             {
-        //                 printed = snprintf(pcInsert, iInsertLen, "/t_schedule.cgi?day=1");
-        //             }
-        //             else
-        //             {
-        //                 printed = snprintf(pcInsert, iInsertLen, "/t_schedule.cgi?day=0");
-        //             }            
-        //             break;                
-        //         }
-        //     }
-        // }                                                                                                                                                   
-        // break;        
+        case SSI_calpge: //calpge
+        {
+            if (app_web.access_point_mode)
+            {
+                printed = snprintf(pcInsert, iInsertLen, "/network.shtml");
+            }
+            else
+            {
+                if (sys->use_monday_as_week_start)
+                {
+                    //printf("redirecting to landscape_monday.shtml\n");
+                    printed = snprintf(pcInsert, iInsertLen, "/tm_thermostat.shtml");
+                }
+                else
+                {
+                    //printf("redirecting to landscape.shtml\n");
+                    printed = snprintf(pcInsert, iInsertLen, "/ts_thermostat.shtml");
+                } 
+            }
+        }                                                                                                                                                   
+        break; 
+        case SSI_porpge: //porpge
+        {
+            if (app_web.access_point_mode)
+            {
+                printed = snprintf(pcInsert, iInsertLen, "/network.shtml");
+            }
+            else
+            { 
+                if (sys->use_monday_as_week_start)
+                {
+                    printed = snprintf(pcInsert, iInsertLen, "/cgi_t_schedule.shtml?day=1");
+                }
+                else
+                {
+                    printed = snprintf(pcInsert, iInsertLen, "/cgi_t_schedule.shtml?day=0");
+                } 
+            }
+        }                                                                                                                                                   
+        break;        
         // // case SSI_swlhst: //swlhst
         // // {
         // //     printed = snprintf(pcInsert, iInsertLen, "%s", web.software_server);
@@ -1107,7 +1040,17 @@ u16_t application_ssi_handler(int iIndex, char *pcInsert, int iInsertLen, void *
         //     //printed = snprintf(pcInsert, iInsertLen, "%s", cfg->setpoint_name[iIndex-SSI_sp1nme]); 
         //     printf("error - setpoint_name is not longer supported\n");
         // }                     
-        // break; 
+        // break;
+        case SSI_redir:
+            if (((WEB_SESSION_STATE_T *)connection_state)->redirect_url)
+            {
+                printed = snprintf(pcInsert, iInsertLen, "%s", ((WEB_SESSION_STATE_T *)connection_state)->redirect_url);
+            }
+            else
+            {
+                printed = snprintf(pcInsert, iInsertLen, "/index.shtml");
+            }
+            break;         
         case SSI_sp1tmp: //sp1tmp
         case SSI_sp2tmp: //sp2tmp
         case SSI_sp3tmp: //sp3tmp
@@ -2042,7 +1985,8 @@ u16_t application_ssi_handler(int iIndex, char *pcInsert, int iInsertLen, void *
 
         default:
         {
-            printed = snprintf(pcInsert, iInsertLen, "Unhandled SSI tag");    
+            printed = snprintf(pcInsert, iInsertLen, "Unhandled SSI tag"); 
+            *error_status = 1;   
         }
         break;                 
     }

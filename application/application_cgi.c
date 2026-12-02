@@ -2462,7 +2462,7 @@ const char * cgi_thermostat_period_add_handler(int iIndex, int iNumParams, char 
     int len = 0;
     char *next_page = "/t_schedule.shtml";
        
-
+    connection_state->redirect_url = "/t_schedule.shtml";
 
     //printf("Got request to cancel editing thermostat period. row = %d\n", app_web.thermostat_period_row);
 
@@ -2488,6 +2488,7 @@ const char * cgi_thermostat_period_add_handler(int iIndex, int iNumParams, char 
             }
             cfg->setpoint_mode[i] = HVAC_AUTO;
             next_page = "/tp_edit.shtml";
+            connection_state->redirect_url = "/tp_edit.shtml";;
             break;
         }
     }
@@ -3274,39 +3275,39 @@ const char * cgi_advanced_settings(int iIndex, int iNumParams, char *pcParam[], 
 static const MY_CGI_T application_cgi_handlers[] = 
 {
     // {"/schedule.cgi",                   cgi_schedule_handler},
-    {"/sunday.cgi",                     cgi_weekday_handler},   //-START- days of week must be consecutive AND start at index 1
-    {"/monday.cgi",                     cgi_weekday_handler},
-    {"/tuesday.cgi",                    cgi_weekday_handler},
-    {"/wednesday.cgi",                  cgi_weekday_handler},
-    {"/thursday.cgi",                   cgi_weekday_handler},
-    {"/friday.cgi",                     cgi_weekday_handler},
-    {"/saturday.cgi",                   cgi_weekday_handler},   //-END- days of week must be consecutive 
-    {"/durinc.cgi",                     cgi_inc_duration_handler}, 
-    {"/durdec.cgi",                     cgi_dec_duration_handler},    
-    {"/hrinc.cgi",                      cgi_inc_hour_handler}, 
-    {"/mininc.cgi",                     cgi_inc_minute_handler},  
-    {"/hrdec.cgi",                      cgi_dec_hour_handler}, 
-    {"/mindec.cgi",                     cgi_dec_minute_handler},    
-    {"/ecowitt.cgi",                    cgi_ecowitt_handler},   
-    {"/psched.cgi",                     cgi_portrait_schedule_handler},     
-    {"/dsched.cgi",                     cgi_day_schedule_handler},   
-    {"/mood.cgi",                       cgi_mood_handler},         
-    {"/remote_led_strips.cgi",          cgi_remote_led_strips},   
+    // {"/sunday.cgi",                     cgi_weekday_handler},   //-START- days of week must be consecutive AND start at index 1
+    // {"/monday.cgi",                     cgi_weekday_handler},
+    // {"/tuesday.cgi",                    cgi_weekday_handler},
+    // {"/wednesday.cgi",                  cgi_weekday_handler},
+    // {"/thursday.cgi",                   cgi_weekday_handler},
+    // {"/friday.cgi",                     cgi_weekday_handler},
+    // {"/saturday.cgi",                   cgi_weekday_handler},   //-END- days of week must be consecutive 
+    // {"/durinc.cgi",                     cgi_inc_duration_handler}, 
+    // {"/durdec.cgi",                     cgi_dec_duration_handler},    
+    // {"/hrinc.cgi",                      cgi_inc_hour_handler}, 
+    // {"/mininc.cgi",                     cgi_inc_minute_handler},  
+    // {"/hrdec.cgi",                      cgi_dec_hour_handler}, 
+    // {"/mindec.cgi",                     cgi_dec_minute_handler},    
+    // {"/ecowitt.cgi",                    cgi_ecowitt_handler},   
+    // {"/psched.cgi",                     cgi_portrait_schedule_handler},     
+    // {"/dsched.cgi",                     cgi_day_schedule_handler},   
+    // {"/mood.cgi",                       cgi_mood_handler},         
+    // {"/remote_led_strips.cgi",          cgi_remote_led_strips},   
     // {"/relay.cgi",                      cgi_relay_handler}, 
-    {"/led_strip.cgi",                  cgi_led_strip_handler},  
-    {"/setpoints.cgi",                  cgi_setpoints_handler},      
-    {"/periods.cgi",                    cgi_periods_handler},      
-    {"/ts_change.cgi",                  cgi_thermostat_schedule_change_handler},   
-    {"/tp_delete.cgi",                  cgi_thermostat_period_delete_handler},    
-    {"/tp_add.cgi",                     cgi_thermostat_period_add_handler}, 
-    {"/tp_edit.cgi",                    cgi_thermostat_period_edit_handler},   
-    {"/tp_cancel.cgi",                  cgi_thermostat_period_cancel_handler},    
-    {"/t_schedule.cgi",                 cgi_thermostat_schedule_handler}, 
-    {"/powerwall.cgi",                  cgi_powerwall_handler},   
-    {"/t_copy.cgi",                     cgi_thermostat_copy_handler},
-    {"/t_gpio.cgi",                     cgi_thermostat_gpio_handler},   
-    {"/t_sensors.cgi",                  cgi_temperature_sensors},
-    {"/t_advanced.cgi",                 cgi_advanced_settings},      
+    // {"/led_strip.cgi",                  cgi_led_strip_handler},  
+    {"/cgi_setpoints.shtml",                  cgi_setpoints_handler},      
+    {"/cgi_periods.shtml",                    cgi_periods_handler},      
+    {"/cgi_ts_change.shtml",                  cgi_thermostat_schedule_change_handler},   
+    {"/cgi_tp_delete.shtml",                  cgi_thermostat_period_delete_handler},    
+    {"/cgi_tp_add.shtml",                     cgi_thermostat_period_add_handler}, 
+    {"/cgi_tp_edit.shtml",                    cgi_thermostat_period_edit_handler},   
+    {"/cgi_tp_cancel.shtml",                  cgi_thermostat_period_cancel_handler},    
+    {"/cgi_t_schedule.shtml",                 cgi_thermostat_schedule_handler}, 
+    {"/cgi_powerwall.shtml",                  cgi_powerwall_handler},   
+    {"/cgi_t_copy.shtml",                     cgi_thermostat_copy_handler},
+    {"/cgi_t_gpio.shtml",                     cgi_thermostat_gpio_handler},   
+    {"/cgi_t_sensors.shtml",                  cgi_temperature_sensors},
+    {"/cgi_t_advanced.shtml",                 cgi_advanced_settings},      
 };
 
 /**
@@ -3361,7 +3362,7 @@ void *fs_state_init(struct fs_file *file, const char *name)
             if (session) 
             {
                 // set baseline defaults
-                session->hello_world_state_variable = 0; 
+                session->redirect_url = "/index.shtml"; 
 
                 // bind custom tracking struct directly to the file instance
                 file->state = session;             
