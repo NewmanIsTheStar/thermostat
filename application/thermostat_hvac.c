@@ -1,0 +1,931 @@
+/**
+ * Copyright (c) 2024 NewmanIsTheStar
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "pico/cyw43_arch.h"
+#include "pico/stdlib.h"
+#include "pico/util/datetime.h"
+//#include "hardware/rtc.h"
+#include "hardware/watchdog.h"
+#include <hardware/flash.h>
+#include "hardware/i2c.h"
+
+#include "lwip/netif.h"
+#include "lwip/ip4_addr.h"
+#include "lwip/apps/lwiperf.h"
+#include "lwip/opt.h"
+#include "lwip/sockets.h"
+#include "lwip/sys.h"
+
+#include "FreeRTOS.h"
+#include "FreeRTOSConfig.h"
+#include "task.h"
+#include "timers.h"
+#include "queue.h"
+
+#include "stdarg.h"
+
+#include "watchdog.h"
+// #include "weather.h"
+#include "thermostat.h"
+// #include "flash.h"
+#include "calendar.h"
+#include "utility.h"
+#include "config.h"
+// #include "led_strip.h"
+// #include "message.h"
+#include "altcp_tls_mbedtls_structs.h"
+#include "powerwall.h"
+#include "pluto.h"
+#include "tm1637.h"
+#include "application_web.h"
+#include "application_config.h"
+
+typedef struct
+{
+    TimerHandle_t timer_handle;
+    bool timer_expired;
+} CLIMATE_TIMERS_T;
+
+typedef enum
+{
+    HVAC_LOCKOUT_TIMER   = 0,
+    HVAC_OVERSHOOT_TIMER = 1,   
+    HVAC_FAULT_TIMER     = 2,     
+    NUM_HVAC_TIMERS      = 3
+} CLIMATE_TIMER_INDEX_T;
+
+// prototypes
+int set_hvac_gpio(THERMOSTAT_STATE_T thermostat_state);
+int hvac_timer_start(CLIMATE_TIMER_INDEX_T timer_index, int minutes);
+int hvac_timer_stop(CLIMATE_TIMER_INDEX_T timer_index);
+bool hvac_timer_expired(CLIMATE_TIMER_INDEX_T timer_index);
+void vTimerCallback(TimerHandle_t xTimer);
+int update_current_setpoints(THERMOSTAT_STATE_T last_active, long int temperaturex10, int temporary_set_point_offsetx10);
+long int sanitize_setpoint(long int setpoint);
+bool temporary_setpoint_offset_changed(void);
+int thermostat_relay_lockout_stop(void);
+
+// external variables
+// extern NON_VOL_VARIABLES_T config;
+extern APP_WEB_VARIABLES_T app_web;
+//extern long int temperaturex10;
+
+// gloabl variables
+static THERMOSTAT_MODE_T scheduled_mode = HVAC_AUTO;         // scheduled mode
+static CLIMATE_TIMERS_T climate_timers[NUM_HVAC_TIMERS];     // set of timers used to control state
+static bool relay_gpio_ok = false;                           // ok to use configured gpio
+
+/*!
+ * \brief Open or close relay based on schedule and climate conditions
+ * 
+ * \return 0 irrigation off, 1 irrigation on, 1 irrigation usurped
+ */
+THERMOSTAT_STATE_T control_thermostat_relays(long int temperaturex10)
+{
+    static THERMOSTAT_STATE_T thermostat_state = HEATING_AND_COOLING_OFF;
+    static THERMOSTAT_STATE_T last_active = HEATING_AND_COOLING_OFF;
+    static THERMOSTAT_STATE_T next_active = HEATING_AND_COOLING_OFF; 
+    static THERMOSTAT_MODE_T effective_mode = HVAC_AUTO;  
+    THERMOSTAT_MODE_T front_panel_mode;
+    TickType_t lockout_remaining_ticks = 0;  
+    bool cooling_allowed = false;
+    bool heating_allowed = false;
+    bool fan_allowed = false;     
+    int temporary_set_point_offsetx10 = 0;  
+
+    // check temperature is valid
+    if (temperaturex10 != TEMPERATURE_INVALID)
+    {
+        // check for temperature offset entered on front panel display
+        temporary_set_point_offsetx10 = display_get_setpoint_offset();
+        
+        // determine current setpoints based on schedule, powerwall status and last cycle
+        update_current_setpoints(last_active, temperaturex10, temporary_set_point_offsetx10);
+
+        // determine effective mode
+        front_panel_mode = get_front_panel_mode();
+
+        if (front_panel_mode == HVAC_AUTO)
+        {
+            effective_mode = scheduled_mode;
+        }
+        else if (front_panel_mode != effective_mode)  
+        {
+            // user has set a new mode on the front panel
+            effective_mode = front_panel_mode;
+
+            // reset state machine to immediately process mode change        
+            thermostat_state = HEATING_AND_COOLING_OFF;
+            next_active =  HEATING_AND_COOLING_OFF;
+            last_active =  HEATING_AND_COOLING_OFF; 
+            thermostat_relay_lockout_stop();
+            
+            // reset hvac gpio
+            set_hvac_gpio(thermostat_state);
+        }
+        app_web.thermostat_effective_mode = effective_mode;
+
+        if (temporary_setpoint_offset_changed())
+        {
+            // user has changed temperature on front panel so cancel lockouts
+            thermostat_relay_lockout_stop();
+        }
+
+        // determine permitted operations
+        switch(effective_mode)
+        {
+            default:
+            case HVAC_OFF:
+                cooling_allowed = false;
+                heating_allowed = false;
+                fan_allowed = false;
+                break;
+            case HVAC_HEATING_ONLY:
+                cooling_allowed = false;
+                heating_allowed = true;
+                fan_allowed = true;
+                break;            
+            case HVAC_COOLING_ONLY:
+                cooling_allowed = true;
+                heating_allowed = false;
+                fan_allowed = true;
+                break;
+            case HVAC_FAN_ONLY:
+                cooling_allowed = false;
+                heating_allowed = false;
+                fan_allowed = true;
+                break;        
+            case HVAC_AUTO: 
+            case HVAC_HEAT_AND_COOL:      
+                cooling_allowed = true;
+                heating_allowed = true;
+                fan_allowed = true;
+                break;        
+        }   
+
+        // update thermostat state
+        switch(thermostat_state)
+        {
+        default:    
+        case HEATING_AND_COOLING_OFF:
+        case FAN_ONLY_IN_PROGRESS:
+            if (cooling_allowed & (temperaturex10 > (app_web.thermostat_cooling_set_point + cfg->thermostat_hysteresis)))
+            {
+                if (last_active != HEATING_IN_PROGRESS)
+                {
+                    send_syslog_message("thermostat", "Cooling commenced");            
+                    snprintf(app_web.status_message, sizeof(app_web.status_message), "Cooling in progress");            
+
+                    set_hvac_gpio(COOLING_IN_PROGRESS);
+
+                    // lockout state changes
+                    hvac_timer_start(HVAC_LOCKOUT_TIMER, cfg->minimum_cooling_on_mins);                 
+                    thermostat_state = THERMOSTAT_LOCKOUT;                 
+                    next_active =  COOLING_IN_PROGRESS; 
+
+                    set_hvac_lag(COOLING_LAG);
+                }
+                else
+                {
+                    send_syslog_message("thermostat", "Transition from heating to cooling! Lockout commenced!");
+                    snprintf(app_web.status_message, sizeof(app_web.status_message), "Transition from heating to cooling");                
+
+                    set_hvac_gpio(HEATING_AND_COOLING_OFF);
+
+                    // lockout state changes
+                    hvac_timer_start(HVAC_LOCKOUT_TIMER, cfg->heating_to_cooling_lockout_mins);                 
+                    thermostat_state = THERMOSTAT_LOCKOUT;                 
+                    next_active =  HEATING_AND_COOLING_OFF;
+                    last_active =  HEATING_AND_COOLING_OFF;                                   
+                }
+            } else if (heating_allowed && (temperaturex10 < (app_web.thermostat_heating_set_point - cfg->thermostat_hysteresis)))
+            {
+                if (last_active != COOLING_IN_PROGRESS)
+                {
+                    send_syslog_message("thermostat", "Heating commenced");            
+                    snprintf(app_web.status_message, sizeof(app_web.status_message), "Heating in progress");            
+
+                    
+                    set_hvac_gpio(HEATING_IN_PROGRESS);
+                    
+                    // lockout state changes
+                    hvac_timer_start(HVAC_LOCKOUT_TIMER, cfg->minimum_heating_on_mins);
+                    thermostat_state = THERMOSTAT_LOCKOUT;                
+                    next_active =  HEATING_IN_PROGRESS;
+
+                    set_hvac_lag(HEATING_LAG);  
+                }
+                else
+                {
+                    send_syslog_message("thermostat", "Transition from cooling to heating! Lockout commenced!");
+                    snprintf(app_web.status_message, sizeof(app_web.status_message), "Transition from cooling to heating"); 
+
+                    set_hvac_gpio(HEATING_AND_COOLING_OFF);
+
+                    // lockout state changes
+                    hvac_timer_start(HVAC_LOCKOUT_TIMER, cfg->heating_to_cooling_lockout_mins);
+                    thermostat_state = THERMOSTAT_LOCKOUT;                
+                    next_active =  HEATING_AND_COOLING_OFF;
+                    last_active =  HEATING_AND_COOLING_OFF;                                                      
+                }                        
+            }
+            else if ((effective_mode == HVAC_FAN_ONLY) && (thermostat_state != FAN_ONLY_IN_PROGRESS))
+            {           
+                set_hvac_gpio(FAN_ONLY_IN_PROGRESS);  
+                thermostat_state = FAN_ONLY_IN_PROGRESS;     
+            }        
+            break;
+        case HEATING_IN_PROGRESS:
+            if (temperaturex10 > (app_web.thermostat_heating_set_point + cfg->thermostat_hysteresis))
+            {
+                send_syslog_message("thermostat", "Heating completed");            
+                snprintf(app_web.status_message, sizeof(app_web.status_message), "Heating completed");  
+                mark_hvac_off(HEATING_LAG, temperaturex10);         
+
+                set_hvac_gpio(HEATING_AND_COOLING_OFF);
+
+                // check for excessive overshoot that could trigger cooling
+                if (temperaturex10 > (app_web.thermostat_cooling_set_point - cfg->thermostat_hysteresis))
+                {
+                    send_syslog_message("thermostat", "Excessive overshoot. Suspending operation.");            
+                    snprintf(app_web.status_message, sizeof(app_web.status_message), "Excessive overshoot. Suspending operation."); 
+                    
+                    // lockout state changes
+                    hvac_timer_start(HVAC_LOCKOUT_TIMER, cfg->minimum_heating_off_mins);             
+                    thermostat_state = THERMOSTAT_LOCKOUT;                     
+                    next_active =  EXCESSIVE_OVERSHOOT;
+                    last_active = HEATING_IN_PROGRESS;                
+                }
+                else
+                {
+                    // lockout state changes
+                    hvac_timer_start(HVAC_LOCKOUT_TIMER, cfg->minimum_heating_off_mins);             
+                    thermostat_state = THERMOSTAT_LOCKOUT;                       
+                    next_active =  HEATING_AND_COOLING_OFF;
+                    last_active = HEATING_IN_PROGRESS;
+                }
+            } 
+            else
+            {
+                    predicted_time_to_temperature(app_web.thermostat_heating_set_point + cfg->thermostat_hysteresis);
+            }
+            break;
+        case COOLING_IN_PROGRESS:
+            if (temperaturex10 < (app_web.thermostat_cooling_set_point - cfg->thermostat_hysteresis))
+            {
+                send_syslog_message("thermostat", "Cooling completed");            
+                snprintf(app_web.status_message, sizeof(app_web.status_message), "Cooling completed"); 
+                mark_hvac_off(COOLING_LAG, temperaturex10);
+
+                set_hvac_gpio(HEATING_AND_COOLING_OFF);
+
+                // check for excessive overshoot that could trigger heating
+                if (temperaturex10 < (app_web.thermostat_heating_set_point + cfg->thermostat_hysteresis))
+                {
+                    send_syslog_message("thermostat", "Excessive overshoot. Suspending operation.");            
+                    snprintf(app_web.status_message, sizeof(app_web.status_message), "Excessive overshoot. Suspending operation."); 
+
+                    // lockout state changes
+                    hvac_timer_start(HVAC_LOCKOUT_TIMER, cfg->minimum_cooling_off_mins);            
+                    thermostat_state = THERMOSTAT_LOCKOUT;            
+                    next_active =  EXCESSIVE_OVERSHOOT;    
+                    last_active = COOLING_IN_PROGRESS;  
+                }
+                else
+                {
+                    // lockout state changes
+                    hvac_timer_start(HVAC_LOCKOUT_TIMER, cfg->minimum_cooling_off_mins);            
+                    thermostat_state = THERMOSTAT_LOCKOUT;            
+                    next_active =  HEATING_AND_COOLING_OFF;    
+                    last_active = COOLING_IN_PROGRESS;  
+                }          
+            }
+            else
+            {
+                predicted_time_to_temperature(app_web.thermostat_cooling_set_point - cfg->thermostat_hysteresis);
+            } 
+            break;
+        case DUCT_PURGE:
+            if (0 /*time expired*/)
+            {
+                send_syslog_message("thermostat", "Duct purge complete");            
+                snprintf(app_web.status_message, sizeof(app_web.status_message), "Duct purge completed"); 
+
+                // disable lockout
+                hvac_timer_start(HVAC_LOCKOUT_TIMER, 0);
+                thermostat_state = HEATING_AND_COOLING_OFF;
+            } 
+            break;   
+        case THERMOSTAT_LOCKOUT:
+            // check if lockout complete
+            if (hvac_timer_expired(HVAC_LOCKOUT_TIMER))
+            {
+                // change to next active state
+                thermostat_state = next_active;
+                if (thermostat_state == EXCESSIVE_OVERSHOOT)
+                {
+                    hvac_timer_start(HVAC_OVERSHOOT_TIMER, 2*60*60*1000); 
+                }
+            }
+            else
+            {
+                //printf("HVAC CONTROL DAMPING LOCKOUT -- no control changed permitted at present\n");
+            }               
+            break;    
+        case EXCESSIVE_OVERSHOOT:    
+            if ((last_active == HEATING_IN_PROGRESS) &&
+                (temperaturex10 < (app_web.thermostat_heating_set_point + cfg->thermostat_hysteresis)))
+            {
+                send_syslog_message("thermostat", "Temperature has fallen to target range. Resuming operation");            
+                snprintf(app_web.status_message, sizeof(app_web.status_message), "Resuming operation"); 
+
+                thermostat_state = HEATING_AND_COOLING_OFF;
+            }
+
+            if ((last_active == COOLING_IN_PROGRESS) &&
+                (temperaturex10 > (app_web.thermostat_cooling_set_point - cfg->thermostat_hysteresis)))
+            {
+                send_syslog_message("thermostat", "Temperature has risen to target range. Resuming operation");            
+                snprintf(app_web.status_message, sizeof(app_web.status_message), "Resuming operation"); 
+
+                thermostat_state = HEATING_AND_COOLING_OFF;
+            }    
+            
+            if (hvac_timer_expired(HVAC_OVERSHOOT_TIMER))
+            {
+                send_syslog_message("thermostat", "Overshoot timeout.  Resuming operation");            
+                snprintf(app_web.status_message, sizeof(app_web.status_message), "Resuming operation");  
+                
+                thermostat_state = HEATING_AND_COOLING_OFF;
+            }
+            break;                        
+        case FAULT_LOCKOUT:
+            // check if lockout complete
+            if (hvac_timer_expired(HVAC_FAULT_TIMER))
+            {
+                // change to next active state
+                thermostat_state = next_active;
+            }              
+            break;             
+        }
+    }
+    else
+    {
+        // temperature is invalid so ensure that system is off
+        if (thermostat_state != HEATING_AND_COOLING_OFF)
+        {
+            send_syslog_message("thermostat", "HVAC disabled. Temperature sensor failed.");            
+            snprintf(app_web.status_message, sizeof(app_web.status_message), "HVAC disabled. Temperature sensor failed."); 
+
+            // lockout state changes for 60 minutes
+            hvac_timer_start(HVAC_FAULT_TIMER, 60);   
+
+            last_active =  thermostat_state;             
+            thermostat_state = FAULT_LOCKOUT;                     
+            next_active =  HEATING_AND_COOLING_OFF;            
+        }
+
+        // unconditionally set relays off
+        set_hvac_gpio(HEATING_AND_COOLING_OFF);        
+    }
+                               
+    return(thermostat_state);
+}
+
+/*!
+ * \brief Start timer
+ * 
+ * \return non-zero on error
+ */
+int hvac_timer_start(CLIMATE_TIMER_INDEX_T timer_index, int minutes)
+{
+    int err = 0;          
+
+    if (climate_timers[HVAC_LOCKOUT_TIMER].timer_handle)
+    {
+        if (minutes > 0)
+        {
+            // begin new lockout period  TODO error checking
+            climate_timers[HVAC_LOCKOUT_TIMER].timer_expired = false;
+            xTimerChangePeriod(climate_timers[HVAC_LOCKOUT_TIMER].timer_handle, minutes*60*1000, 1000);
+            xTimerStart(climate_timers[HVAC_LOCKOUT_TIMER].timer_handle, 1000);
+        }
+    }
+    else
+    {
+        err = 1;
+    }
+
+    return(err);
+}
+
+/*!
+ * \brief Stop timer
+ * 
+ * \return true if timer expired
+ */
+int hvac_timer_stop(CLIMATE_TIMER_INDEX_T timer_index)
+{
+    int err = 0;         
+ 
+    xTimerStart(climate_timers[HVAC_LOCKOUT_TIMER].timer_handle, 0);
+    climate_timers[timer_index].timer_expired = true;
+    
+    return(err);
+}
+
+/*!
+ * \brief Check timer
+ * 
+ * \return true if timer expired
+ */
+bool hvac_timer_expired(CLIMATE_TIMER_INDEX_T timer_index)
+{
+    bool expired = false;          
+ 
+    expired = climate_timers[timer_index].timer_expired;
+    
+    return(expired);
+}
+
+/*!
+ * \brief Set HVAC Control GPIOs
+ * 
+ * \return 
+ */
+int set_hvac_gpio(THERMOSTAT_STATE_T thermostat_state)
+{
+    int err = 0;
+
+    // set the gpio output connected to the relay    
+    //if (cfg->thermostat_enable && gpio_valid(cfg->heating_gpio) && gpio_valid(cfg->cooling_gpio) && gpio_valid(cfg->fan_gpio))
+    if (cfg->thermostat_enable && relay_gpio_ok)
+    {
+        switch (thermostat_state)
+        {
+        case EXCESSIVE_OVERSHOOT:        
+        case HEATING_AND_COOLING_OFF:
+            printf("Heating, Cooling and Fan off\n");
+            gpio_put(cfg->heating_gpio, 0);
+            gpio_put(cfg->cooling_gpio, 0);
+            gpio_put(cfg->fan_gpio, 0);   
+            break;
+        case HEATING_IN_PROGRESS:
+            printf("Heating on, Cooling and Fan off\n");
+            gpio_put(cfg->heating_gpio, 1);
+            gpio_put(cfg->cooling_gpio, 0);
+            gpio_put(cfg->fan_gpio, 0);      // when heating the thermostat is *not* responsible for turning on the fan (to avoid blowing cold air)
+            break;
+        case COOLING_IN_PROGRESS:
+            printf("Cooling on, Fan on and Heating off\n");
+            gpio_put(cfg->heating_gpio, 0);
+            gpio_put(cfg->cooling_gpio, 1);
+            gpio_put(cfg->fan_gpio, 1);      // it is conventional for the thermostat to turn on the fan when cooling
+            break;                 
+        case FAN_ONLY_IN_PROGRESS:
+            printf("Fan on, Cooling and Heating off\n");
+            gpio_put(cfg->heating_gpio, 0);
+            gpio_put(cfg->cooling_gpio, 0);
+            gpio_put(cfg->fan_gpio, 1);      // air circulation only
+            break;                    
+        case DUCT_PURGE:
+            printf("Heating and Cooling off and Fan on\n");
+            gpio_put(cfg->heating_gpio, 0);
+            gpio_put(cfg->cooling_gpio, 0);
+            gpio_put(cfg->fan_gpio, 1);   
+            break; 
+        default:
+        case THERMOSTAT_LOCKOUT:
+            err = 1;
+            break;         
+        }
+
+        hvac_log_state_change(thermostat_state);
+    }
+    else
+    {
+        err = 1;
+    } 
+
+    return(err);
+}
+
+/*!
+ * \brief Timer callback
+ *
+ * \param[in]   timer handle      handle of timer that expired
+ * 
+ * \return nothing
+ */
+void vTimerCallback(TimerHandle_t xTimer)
+ {
+    int id;
+
+    if (xTimer)
+    {
+        id = (int)pvTimerGetTimerID(xTimer);
+
+        if ((id >= 0) && (id < NUM_HVAC_TIMERS))
+        {
+            climate_timers[id].timer_expired = true;
+        }
+    }
+ }
+
+ int initialize_hvac_control(void)
+{
+    int err = 0;
+    int i;
+
+    if (relay_gpio_ok)
+    {
+        // create hvac timers
+        for (i=0; i < NUM_HVAC_TIMERS; i++)
+        {
+            climate_timers[i].timer_handle = xTimerCreate("Timer", 1000, pdFALSE, (void *)i, vTimerCallback);  
+
+            //printf("Created timer with handle = %p\n", climate_timers[i].timer_handle);
+        }
+
+        //initialize hvac gpios
+        gpio_init(cfg->heating_gpio);
+        gpio_put(cfg->heating_gpio, 0);
+        gpio_set_dir(cfg->heating_gpio, true);
+
+        gpio_init(cfg->cooling_gpio);
+        gpio_put(cfg->cooling_gpio, 0);
+        gpio_set_dir(cfg->cooling_gpio, true); 
+        
+        gpio_init(cfg->fan_gpio);
+        gpio_put(cfg->fan_gpio, 0);
+        gpio_set_dir(cfg->fan_gpio, true);
+
+        err = 0;
+    }
+    else
+    {
+        err = 1;
+    }
+
+    return(err);
+}
+
+/*!
+ * \brief Compute the current heating and cooling setpoints
+ * 
+ * \return nothing
+ */
+int update_current_setpoints(THERMOSTAT_STATE_T last_active, long int temperaturex10, int temporary_set_point_offsetx10)
+{
+    int err = 0;
+    static SETPOINT_BIAS_T setpoint_bias = SETPOINT_BIAS_UNDEFINED;
+    int i;
+    int mow;
+    int candidate_start_mow = 0;
+    long int candidate_temperature = 0;
+    long int candidate_heating_temperature = 0;
+    long int candidate_cooling_temperature = 0;
+    THERMOSTAT_MODE_T candidate_mode = HVAC_AUTO;
+    THERMOSTAT_MODE_T front_panel_mode = HVAC_AUTO;    
+    THERMOSTAT_MODE_T effective_mode = HVAC_AUTO;
+    int candidate_delta = 0;
+    static bool cooling_disabled = false;
+    static bool heating_disabled = false;
+    static int current_start_mow = 0;
+    int delta = 10079;  // number of minutes in a week
+
+    // get setpoint according to schedule
+    if (!get_mow_local_tz(&mow))
+    {
+        for(i=0; i < NUM_ROWS(cfg->setpoint_temperaturex10); i++)
+        {
+            
+            if (schedule_setpoint_valid(cfg->setpoint_temperaturex10[i], cfg->setpoint_heating_temperaturex10[i], cfg->setpoint_cooling_temperaturex10[i], cfg->setpoint_start_mow[i], cfg->setpoint_mode[i]))
+            {
+
+                candidate_delta = mow_future_delta(cfg->setpoint_start_mow[i], mow);
+
+                if (candidate_delta < delta)
+                {
+                    delta = candidate_delta;
+
+                    candidate_temperature = cfg->setpoint_temperaturex10[i];
+                    candidate_heating_temperature = cfg->setpoint_heating_temperaturex10[i];
+                    candidate_cooling_temperature = cfg->setpoint_cooling_temperaturex10[i];
+                    candidate_start_mow = cfg->setpoint_start_mow[i];
+                    candidate_mode = cfg->setpoint_mode[i];
+                }
+            }
+        }
+
+        //setpointtemperaturex10 = candidate_temperature; // TODO: delete -- set in all cases below
+        scheduled_mode = candidate_mode;                // TODO: access function and/or move to web vairable
+    }
+
+    // check if we've entered a new schedule period
+    if (current_start_mow != candidate_start_mow)
+    {
+        current_start_mow = candidate_start_mow;
+
+        // cancel temporary temperature offset that was set via front panel
+        temporary_set_point_offsetx10 = 0;
+        display_set_setpoint_offset(0);
+
+        // cancel temporary mode that was set via front panel
+        display_set_mode(HVAC_AUTO);
+    }  
+
+    // sanitize setpoints
+    //setpointtemperaturex10 = sanitize_setpoint(setpointtemperaturex10);
+    candidate_temperature = sanitize_setpoint(candidate_temperature);
+    candidate_heating_temperature = sanitize_setpoint(candidate_heating_temperature);
+    candidate_cooling_temperature = sanitize_setpoint(candidate_cooling_temperature);
+
+    // determine effective mode
+    front_panel_mode = get_front_panel_mode();
+    if (front_panel_mode == HVAC_AUTO)
+    {
+        effective_mode = candidate_mode;
+    }
+    else
+    {
+        effective_mode = front_panel_mode;
+    }
+
+    switch(effective_mode)
+    {    
+    case HVAC_AUTO:
+    case HVAC_OFF:  
+    case HVAC_FAN_ONLY:
+    default: 
+        // initial set points are identical
+        app_web.thermostat_set_point = candidate_temperature + temporary_set_point_offsetx10;
+        app_web.thermostat_heating_set_point = candidate_temperature + temporary_set_point_offsetx10;
+        app_web.thermostat_cooling_set_point = candidate_temperature + temporary_set_point_offsetx10;
+
+        // adjust setpoint bias based on last heating or cooling cycle run
+        switch(last_active)
+        {
+        case HEATING_IN_PROGRESS:
+            setpoint_bias = SETPOINT_BIAS_HEATING;
+            break;
+        case COOLING_IN_PROGRESS:
+            setpoint_bias = SETPOINT_BIAS_COOLING;
+            break; 
+        default:
+            break;       
+        }
+        
+        // bias set points to avoid overlapping heating and cooling targets     
+        switch(setpoint_bias)
+        {
+        case SETPOINT_BIAS_HEATING:
+            app_web.thermostat_cooling_set_point += (3*cfg->thermostat_hysteresis);
+            break;
+        case SETPOINT_BIAS_COOLING:
+            app_web.thermostat_heating_set_point -= (3*cfg->thermostat_hysteresis); 
+            break;
+        default:
+        case SETPOINT_BIAS_UNDEFINED:
+            if (temperaturex10 < app_web.thermostat_set_point)
+            {
+                app_web.thermostat_cooling_set_point += (3*cfg->thermostat_hysteresis);
+            }
+            else
+            {
+                app_web.thermostat_heating_set_point -= (3*cfg->thermostat_hysteresis);       
+            }
+            break;    
+        }   
+
+        // set base temperature that will be used on front panel (plus offset provided by user)
+        display_set_base_temperature(candidate_temperature);
+        break;
+    case HVAC_HEAT_AND_COOL:
+        // force minimum hsyteresis
+        if ((candidate_heating_temperature >= candidate_cooling_temperature) ||
+            (abs(candidate_cooling_temperature - candidate_heating_temperature) < (3*cfg->thermostat_hysteresis)))
+        {
+            candidate_heating_temperature = candidate_cooling_temperature - 3*cfg->thermostat_hysteresis;
+        }
+
+        // set auto setpoint based on current temperature (non-functional in this mode but appears on status web page)
+        if (app_web.thermostat_temperature < (candidate_cooling_temperature - cfg->thermostat_hysteresis))
+        {
+            app_web.thermostat_set_point = candidate_heating_temperature + temporary_set_point_offsetx10;  
+            display_set_base_temperature(candidate_heating_temperature);      
+        }
+        else
+        {
+            app_web.thermostat_set_point = candidate_cooling_temperature + temporary_set_point_offsetx10;
+            display_set_base_temperature(candidate_cooling_temperature);
+        }
+
+        // set individual heating and cooling setpoints
+        app_web.thermostat_heating_set_point = candidate_heating_temperature + temporary_set_point_offsetx10;
+        app_web.thermostat_cooling_set_point = candidate_cooling_temperature + temporary_set_point_offsetx10;              
+        break;
+    case HVAC_HEATING_ONLY:
+        // user defined setpoint is for heating
+        candidate_heating_temperature = candidate_temperature;
+
+        // set candidate cooling setpoint (not used in this mode but appears on web page)
+        candidate_cooling_temperature = candidate_heating_temperature + 3*cfg->thermostat_hysteresis;
+
+        // set individual heating and cooling setpoints
+        app_web.thermostat_heating_set_point = candidate_heating_temperature + temporary_set_point_offsetx10;
+        app_web.thermostat_cooling_set_point = candidate_cooling_temperature + temporary_set_point_offsetx10; 
+        
+        // set auto setpoint
+        app_web.thermostat_set_point = candidate_heating_temperature + temporary_set_point_offsetx10;         
+
+        // set base temperature that will be used on front panel (plus offset provided by user)
+        display_set_base_temperature(candidate_heating_temperature);         
+        break;
+    case HVAC_COOLING_ONLY:
+        // user defined setpoint is for cooling
+        candidate_cooling_temperature = candidate_temperature;
+
+        // set candidate heating setpoint (not used in this mode but appears on web page)    
+        candidate_heating_temperature = candidate_cooling_temperature - 3*cfg->thermostat_hysteresis;
+
+        // set individual heating and cooling setpoints        
+        app_web.thermostat_heating_set_point = candidate_heating_temperature + temporary_set_point_offsetx10;
+        app_web.thermostat_cooling_set_point = candidate_cooling_temperature + temporary_set_point_offsetx10;    
+
+        // set auto setpoint
+        app_web.thermostat_set_point = candidate_cooling_temperature + temporary_set_point_offsetx10; 
+
+        // set base temperature that will be used on front panel (plus offset provided by user)
+        display_set_base_temperature(candidate_cooling_temperature);        
+        break;
+    }
+
+    // adjust setpoint according to powerwall status
+    switch(app_web.powerwall_grid_status)
+    {
+    case GRID_DOWN:
+        // grid down setpoint adjustments -- relax setpoints when grid down
+        app_web.thermostat_heating_set_point -= cfg->grid_down_heating_setpoint_decrease;
+        app_web.thermostat_cooling_set_point += cfg->grid_down_cooling_setpoint_increase;
+
+        // sanitize user configured battery levels
+        CLIP(cfg->grid_down_cooling_disable_battery_level, 300, 950);   // 30% - 95%
+        CLIP(cfg->grid_down_heating_disable_battery_level, 300, 950);   // 30% - 95%
+        CLIP(cfg->grid_down_cooling_enable_battery_level,  350, 1000);  // 35% - 100%
+        CLIP(cfg->grid_down_heating_enable_battery_level,  350, 1000);  // 35% - 100%
+
+        // ensure 5% hysteresis for cooling enable/disable
+        if ((cfg->grid_down_cooling_disable_battery_level + 50) >= cfg->grid_down_cooling_enable_battery_level)
+        {
+            cfg->grid_down_cooling_disable_battery_level = cfg->grid_down_cooling_enable_battery_level - 50;
+        }
+
+        // ensure 5% hysteresis for heating enable/disable
+        if ((cfg->grid_down_heating_disable_battery_level + 50) >= cfg->grid_down_heating_enable_battery_level)
+        {
+            cfg->grid_down_heating_disable_battery_level = cfg->grid_down_heating_enable_battery_level - 50;
+        }        
+
+        // disable cooling if battery level too low -- keep disabled until satisfactory level reached
+        if ((app_web.powerwall_battery_percentage < cfg->grid_down_cooling_disable_battery_level) || cooling_disabled)
+        {
+            app_web.thermostat_cooling_set_point = 1500;  //max temp so that cooling is disabled
+            cooling_disabled = true;
+        }
+
+        // disable heating if battery level too low -- keep disabled until satisfactory level reached
+        if ((app_web.powerwall_battery_percentage < cfg->grid_down_heating_disable_battery_level) || heating_disabled)
+        {
+            app_web.thermostat_heating_set_point = -1000;  //min temp so that heating is disabled
+            heating_disabled = true;
+        }
+
+        // enable cooling if battery level satisfactory
+        if ((app_web.powerwall_battery_percentage > cfg->grid_down_cooling_enable_battery_level))
+        {
+            cooling_disabled = false;
+        }    
+
+        // enable heating if battery level satisfactory
+        if ((app_web.powerwall_battery_percentage > cfg->grid_down_heating_enable_battery_level))
+        {
+            heating_disabled = false;
+        }                  
+        break;
+
+    case GRID_UP:
+        cooling_disabled = false;
+        heating_disabled= false; 
+        break;   
+        
+    case GRID_UNKNOWN:
+    default:
+        break;
+    }
+
+    // share setpoint bias with web ui
+    app_web.setpoint_bias = setpoint_bias;
+
+    return(err);
+}
+
+int relay_gpio_enable(bool enable)
+{
+    relay_gpio_ok = enable;
+}
+
+long int sanitize_setpoint(long int setpoint)
+{
+    // sanitize setpoint
+    if (sys->use_archaic_units)
+    {
+        // fahrenheit between 60 and 90
+        if ((setpoint > SETPOINT_MAX_FAHRENHEIT_X_10) || (setpoint < SETPOINT_MIN_FAHRENHEIT_X_10))
+        {
+            setpoint = SETPOINT_DEFAULT_FAHRENHEIT_X_10;
+        }
+    }
+    else
+    {
+        // celsius between 15 and 32
+        if ((setpoint > SETPOINT_MAX_CELSIUS_X_10) || (setpoint < SETPOINT_MIN_CELSIUS_X_10))
+        {
+            setpoint = SETPOINT_DEFAULT_CELSIUS_X_10;
+        }
+    }        
+
+    return(setpoint);
+}
+
+bool temporary_setpoint_offset_changed(void)
+{
+    static int last_temporary_setpoint_offset = 0;
+    bool change = false;
+    int current_temporary_setpoint_offset = 0;
+
+    current_temporary_setpoint_offset = display_get_setpoint_offset();
+
+    if (last_temporary_setpoint_offset != current_temporary_setpoint_offset)
+    {
+        change = true;
+        last_temporary_setpoint_offset = current_temporary_setpoint_offset;
+    }
+
+    return(change);
+}
+
+int thermostat_relay_lockout_stop(void)
+{
+    hvac_timer_stop(HVAC_LOCKOUT_TIMER);
+    hvac_timer_stop(HVAC_OVERSHOOT_TIMER);
+      
+    return(0);
+}
+
+
+/*!
+ * \brief thermostat mode names understood by home assistant [compulsory -- cannot be changed!]
+ * 
+ * \return number of characters output
+ */
+int thermostat_get_home_assistant_mode_string(THERMOSTAT_MODE_T mode, char *string, int len)
+{
+    int printed = 0;
+
+    switch(mode)
+    {
+    case HVAC_AUTO:
+        printed = snprintf(string, len, "auto");
+        break;
+    case HVAC_HEATING_ONLY:
+        printed = snprintf(string, len, "heat");
+        break;
+    case HVAC_COOLING_ONLY:
+        printed = snprintf(string, len, "cool");
+        break;                                            
+    case HVAC_FAN_ONLY:
+        printed = snprintf(string, len, "fan_only");
+        break;
+    case HVAC_HEAT_AND_COOL:
+        printed = snprintf(string, len, "auto");   // home assistant knows heat_cool but the default widget does not seem to support it
+        break;                                      
+    case HVAC_OFF:
+        printed = snprintf(string, len, "off");            
+        break;
+    default:
+        printed = snprintf(string, len, "mystery mode (%d)", mode);
+        printf("unrecognized mode passed to thermostat_get_home_assistant_mode_string()\n");
+        break;
+    }
+
+    // force zero termination
+    string[len] = 0;
+
+    return(printed);
+}

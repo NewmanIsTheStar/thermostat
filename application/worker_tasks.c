@@ -8,14 +8,16 @@
 #include "task.h"
 #include "worker_tasks.h"
 
-#include "hello_world_task.h"
+#include "mqtt.h"
+#include "thermostat.h"
 //#include "shell.h"
 
 // worker tasks to launch and monitor
 WORKER_TASK_T worker_tasks[] =
 {
   //  function            name                    stack   priority            
-  {   hello_world_task,   "Hello World Task",     8096,   1},          
+  {   thermostat_task,    "Thermostat Task",      8096,   1},       
+  {   mqtt_task,          "MQTT Task",            8096,   1},           
 
   // {   shell_task,       "Shell Task",                  8096,   1},   
 
