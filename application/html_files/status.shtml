@@ -62,7 +62,8 @@ body {
     <a href="/mqtt.shtml">MQTT</a>   
     <a href="/units.shtml">Foibles</a> 
     <a href="/gpio_defaults.shtml">GPIO</a>       
-    <a href="/software_load.shtml">Upgrade</a>        
+    <a href="/software_load.shtml">Upgrade</a> 
+    <a href="/shell.shtml" target="_blank" rel="noopener noreferrer">Shell</a>          
     <a href="/status.shtml">Status</a>
     <a href="/index.shtml">&#8629</a>     
   </div>

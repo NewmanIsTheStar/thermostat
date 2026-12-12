@@ -52,9 +52,9 @@ body {
     <a href="/t_gpio.shtml">GPIO</a>
     <a href="/powerwall.shtml">Powerwall</a>
     <a href="/t_advanced.shtml">Advanced</a>     
-    <a href="/t_history.shtml">History</a> 
-    <a href="/t_status.shtml">Status</a>       
-    <a href="/network.shtml">System</a>          
+    <a href="/t_history.shtml">History</a>      
+    <a href="/network.shtml">System</a>  
+    <a href="/t_status.shtml">Status</a>              
     <p><a href="/index.shtml">&#8629</a></p>    
   </div>
 
